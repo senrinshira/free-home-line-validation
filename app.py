@@ -11,9 +11,11 @@ Environment:
   CHECK_TOKEN            shared secret protecting /exit
   PORT                   HTTP port (PaaS provides)
 """
+import base64
 import ctypes as C
 import json
 import os
+import select
 import threading
 import time
 from contextlib import ExitStack
@@ -24,6 +26,7 @@ from urnetwork import Device, Handle, raw
 
 CANADA_LOCATION_ID = "018bab1d-7c56-ce30-3029-b57965555c68"
 CHECK_TOKEN = os.environ.get("CHECK_TOKEN", "")
+PROXY_PASSWORD = os.environ.get("PROXY_PASSWORD", "")
 
 _device = None
 _stack = None
@@ -126,6 +129,77 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def do_CONNECT(self):
+        # HTTP CONNECT proxy entry (Clash type: http, tls: true).
+        # Authenticated; egress goes through the URnetwork Device.
+        auth = self.headers.get("Proxy-Authorization", "")
+        ok = False
+        if PROXY_PASSWORD and auth.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(auth[6:]).decode()
+                ok = decoded == f"shira:{PROXY_PASSWORD}"
+            except Exception:
+                ok = False
+        if not ok:
+            self.send_response(407)
+            self.send_header("Proxy-Authenticate", 'Basic realm="free-home-line"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        target = self.path
+        if ":" not in target:
+            target += ":443"
+        try:
+            conn = _device.dial("tcp", target, timeout_millis=45000)
+        except Exception:
+            self.send_response(502)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200, "Connection Established")
+        self.end_headers()
+        client = self.connection
+        client.setblocking(False)
+
+        def pump_to_device():
+            try:
+                while True:
+                    ready, _, _ = select.select([client], [], [], 120)
+                    if not ready:
+                        break
+                    data = client.recv(65536)
+                    if not data:
+                        break
+                    conn.write(data)
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close_write()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=pump_to_device, daemon=True)
+        thread.start()
+        try:
+            while True:
+                result = conn.read()
+                if result.data:
+                    client.sendall(result.data)
+                if result.eof:
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def do_GET(self):
         parts = urlsplit(self.path)
