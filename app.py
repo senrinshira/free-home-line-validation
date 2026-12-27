@@ -42,7 +42,9 @@ def take_string(pointer):
 
 def start_device():
     global _device, _stack
-    jwt = os.environ["URNETWORK_CLIENT_JWT"]
+    jwt = os.environ.get("URNETWORK_CLIENT_JWT") or (
+        os.environ["URNETWORK_CLIENT_JWT_1"] + os.environ["URNETWORK_CLIENT_JWT_2"]
+    )
     instance = os.environ["URNETWORK_INSTANCE_ID"]
     stack = ExitStack()
     manager = stack.enter_context(Handle(raw.urnet_new_network_space_manager_no_storage()))
